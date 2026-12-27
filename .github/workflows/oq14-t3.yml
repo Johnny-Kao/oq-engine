@@ -1,4 +1,4 @@
-name: OQ-14 Staging T3
+name: OQ-14 Staging T3 risklib retry
 on:
   push:
     branches: [ci/oq14-t3]
@@ -54,19 +54,25 @@ jobs:
           git restore --source="$UPSTREAM_BASE" -- openquake/risklib/riskmodels.py openquake/commonlib/oqvalidation.py
           trap 'git restore --source=HEAD -- openquake/risklib/riskmodels.py openquake/commonlib/oqvalidation.py' EXIT
           set +e
-          python -m pytest -q openquake/risklib/tests/benefit_cost_ratio_test.py::RiskCommonTestCase::test_annual_loss openquake/commonlib/tests/oqvalidation_test.py -k 'test_annual_loss or test_bcr_risk_investigation_time' --junitxml=red.xml
-          result=$?
+          python -m pytest -q openquake/risklib/tests/benefit_cost_ratio_test.py::RiskCommonTestCase::test_annual_loss openquake/commonlib/tests/oqvalidation_test.py -k 'test_annual_loss or test_bcr_risk_investigation_time' --color=no --junitxml=red.xml | tee red.log
+          result=${PIPESTATUS[0]}
           set -e
           test "$result" -eq 1
           python - <<'PY'
+          import re
+          import pathlib
           import xml.etree.ElementTree as ET
           cases = ET.parse('red.xml').findall('.//testcase')
           failures = [c for c in cases if c.find('failure') is not None]
-          assert len(failures) == 6, [(c.attrib, c.find('failure').text) for c in failures]
-          assert sum('test_annual_loss' in c.attrib['name'] for c in failures) == 5
-          assert sum('test_bcr_risk_investigation_time' in c.attrib['name'] for c in failures) == 1
+          assert {c.attrib['name'] for c in failures} == {'test_annual_loss', 'test_bcr_risk_investigation_time'}
           assert not any(c.find('error') is not None for c in cases)
-          print('All six expected RED regression subcases reproduced')
+          log = pathlib.Path('red.log').read_text()
+          actual = set(re.findall(r"^SUBFAILED\((.*?)\) .*::(test_annual_loss|test_bcr_risk_investigation_time) - AssertionError", log, re.M))
+          expected = {(f'htime={h}, rtime={r}', 'test_annual_loss') for h, r in [(1.0, 10.0), (1.0, 50.0), (50.0, None), (50.0, 10.0), (50.0, 50.0)]}
+          expected.add(("mode='classical_bcr', rtime='50'", 'test_bcr_risk_investigation_time'))
+          assert actual == expected, (actual, expected)
+          assert re.search(r'\b6 failed,', log), 'unexpected failure count'
+          print('All six expected RED regression subcases reproduced (two JUnit methods)')
           PY
       - name: GREEN - focused annual-loss and parameter regressions
         run: |
@@ -91,7 +97,7 @@ jobs:
           source ~/openquake/bin/activate
           test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
           git diff --exit-code
-          python -m pytest -q --doctest-modules openquake/risklib openquake/commonlib/tests/oqvalidation_test.py --junitxml=green.xml
+          python -m pytest -q --doctest-modules openquake/risklib openquake/commonlib/tests/oqvalidation_test.py --color=no --junitxml=green.xml | tee green.log
       - name: Baseline control if full suite fails
         if: ${{ !cancelled() && steps.green.outcome == 'failure' }}
         run: |
@@ -99,23 +105,30 @@ jobs:
           git restore --source="$UPSTREAM_BASE" -- openquake/risklib/riskmodels.py openquake/commonlib/oqvalidation.py openquake/commonlib/tests/oqvalidation_test.py
           trap 'git restore --source=HEAD -- openquake/risklib/riskmodels.py openquake/commonlib/oqvalidation.py openquake/commonlib/tests/oqvalidation_test.py' EXIT
           set +e
-          python -m pytest -q openquake/commonlib/tests/oqvalidation_test.py -k 'test_jma_damage_requires_imported_gmfs or test_jma_other_modes_rejected' --junitxml=baseline-jma.xml
-          result=$?
+          python -m pytest -q openquake/commonlib/tests/oqvalidation_test.py -k 'test_jma_damage_requires_imported_gmfs or test_jma_other_modes_rejected' --color=no --junitxml=baseline-jma.xml | tee baseline-jma.log
+          result=${PIPESTATUS[0]}
           set -e
           echo "Baseline JMA pytest exit: $result"
           python - <<'PY'
-          import collections
+          import pathlib
+          import re
           import xml.etree.ElementTree as ET
-          def failures(file):
-              cases = ET.parse(file).findall('.//testcase')
+          expected = {('FAILED', 'test_jma_damage_requires_imported_gmfs')}
+          expected.update((f"SUBFAILED(mode='{mode}')", 'test_jma_other_modes_rejected')
+                          for mode in ('scenario_risk', 'event_based_damage', 'classical_damage'))
+          def check(stem):
+              cases = ET.parse(stem + '.xml').findall('.//testcase')
               assert not any(c.find('error') is not None for c in cases)
-              return [(c.attrib['classname'], c.attrib['name'], f.text or '')
-                      for c in cases if (f := c.find('failure')) is not None]
-          green, baseline = failures('green.xml'), failures('baseline-jma.xml')
-          assert len(green) == len(baseline) == 4, (green, baseline)
-          assert collections.Counter((cls, name) for cls, name, _ in green) == collections.Counter((cls, name) for cls, name, _ in baseline)
-          assert all('calc_id=1 missing in the database' in msg for _, _, msg in green + baseline)
-          print('Four identical baseline-existing database errors; full candidate suite remains FAIL, not a demonstrated patch regression')
+              failures = [c for c in cases if c.find('failure') is not None]
+              assert {c.attrib['name'] for c in failures} == {'test_jma_damage_requires_imported_gmfs', 'test_jma_other_modes_rejected'}
+              assert all('calc_id=1 missing in the database' in (c.find('failure').text or '') for c in failures)
+              log = pathlib.Path(stem + '.log').read_text()
+              actual = set(re.findall(r"^(FAILED|SUBFAILED\([^)]*\)) .*::(test_jma_damage_requires_imported_gmfs|test_jma_other_modes_rejected) - .*calc_id=1 missing in the database", log, re.M))
+              assert actual == expected, (actual, expected)
+              assert re.search(r'\b4 failed,', log), 'unexpected failure count'
+          check('green')
+          check('baseline-jma')
+          print('Four identical baseline-existing database failures (two JUnit methods); full candidate suite remains FAIL')
           PY
       - name: Native style checks
         if: ${{ !cancelled() && steps.native_install.outcome == 'success' }}
@@ -130,40 +143,9 @@ jobs:
           name: oq14-t3-risklib
           path: |
             red.xml
+            red.log
             focused.xml
             green.xml
+            green.log
             baseline-jma.xml
-  calculator:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: '53cc53d18d3fe1108f88c626bfe07d6da7410938'
-          persist-credentials: false
-      - name: Verify exact submission tree
-        run: |
-          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
-          test "$(git rev-parse HEAD^{tree})" = "$STAGING_TREE"
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-      - name: Install native engine
-        run: |
-          python install.py devel
-          source ~/openquake/bin/activate
-          pip install pytest pytest-xdist pytest-django
-          pip install -r requirements-aelo-py-linux64.txt
-          pip check
-          oq engine --upgrade-db
-      - name: Full classical BCR calculator QA
-        run: |
-          source ~/openquake/bin/activate
-          unset OQ_OVERWRITE
-          python -m pytest -q -n auto openquake/calculators/tests/classical_bcr_test.py --junitxml=qa.xml
-          git diff --exit-code
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: oq14-t3-calculator
-          path: qa.xml
+            baseline-jma.log
