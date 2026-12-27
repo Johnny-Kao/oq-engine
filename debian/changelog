@@ -1,3 +1,6 @@
+  [Johnny Kao]
+  * Avoid repeated standard deviation arrays in Aristeidou 2024.
+
   [Michele Simionato]
   * Fixed the impact jobs producing country reports, which were marked as
     complete before their outputs were available.
