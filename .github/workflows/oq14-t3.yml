@@ -97,6 +97,7 @@ jobs:
           source ~/openquake/bin/activate
           test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
           git diff --exit-code
+          set -o pipefail
           python -m pytest -q --doctest-modules openquake/risklib openquake/commonlib/tests/oqvalidation_test.py --color=no --junitxml=green.xml | tee green.log
       - name: Baseline control if full suite fails
         if: ${{ !cancelled() && steps.green.outcome == 'failure' }}
