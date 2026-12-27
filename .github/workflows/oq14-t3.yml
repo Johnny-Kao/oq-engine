@@ -1,0 +1,169 @@
+name: OQ-14 Staging T3
+on:
+  push:
+    branches: [ci/oq14-t3]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  STAGING_HEAD: '53cc53d18d3fe1108f88c626bfe07d6da7410938'
+  UPSTREAM_BASE: '23f493bea58f6794e896bf8a0214bacc60e577a2'
+  STAGING_TREE: 'ab9ccdf10cf67e4654484620bfb1591e0d18ce45'
+  OQ_DISTRIBUTE: 'no'
+jobs:
+  risklib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '53cc53d18d3fe1108f88c626bfe07d6da7410938'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact submission tree and diff
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          test "$(git rev-parse HEAD~2)" = "$UPSTREAM_BASE"
+          test "$(git rev-list --count "$UPSTREAM_BASE"..HEAD)" = 2
+          test "$(git rev-parse HEAD^{tree})" = "$STAGING_TREE"
+          git diff --check "$UPSTREAM_BASE" HEAD
+          git diff --stat "$UPSTREAM_BASE" HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install and verify native engine
+        id: native_install
+        run: |
+          python install.py devel
+          source ~/openquake/bin/activate
+          pip install pytest pytest-xdist pytest-django flake8 ruff
+          pip install -r requirements-aelo-py-linux64.txt
+          pip check
+          oq engine --upgrade-db
+          python - <<'PY'
+          import pathlib
+          import numba
+          from openquake.risklib import riskmodels
+          print(riskmodels.__file__, 'Numba DISABLE_JIT:', numba.config.DISABLE_JIT)
+          assert pathlib.Path(riskmodels.__file__).resolve().is_relative_to(pathlib.Path.cwd())
+          assert not numba.config.DISABLE_JIT
+          PY
+      - name: RED - exact baseline code, new regression tests
+        run: |
+          source ~/openquake/bin/activate
+          git restore --source="$UPSTREAM_BASE" -- openquake/risklib/riskmodels.py openquake/commonlib/oqvalidation.py
+          trap 'git restore --source=HEAD -- openquake/risklib/riskmodels.py openquake/commonlib/oqvalidation.py' EXIT
+          set +e
+          python -m pytest -q openquake/risklib/tests/benefit_cost_ratio_test.py::RiskCommonTestCase::test_annual_loss openquake/commonlib/tests/oqvalidation_test.py -k 'test_annual_loss or test_bcr_risk_investigation_time' --junitxml=red.xml
+          result=$?
+          set -e
+          test "$result" -eq 1
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse('red.xml').findall('.//testcase')
+          failures = [c for c in cases if c.find('failure') is not None]
+          assert len(failures) == 6, [(c.attrib, c.find('failure').text) for c in failures]
+          assert sum('test_annual_loss' in c.attrib['name'] for c in failures) == 5
+          assert sum('test_bcr_risk_investigation_time' in c.attrib['name'] for c in failures) == 1
+          assert not any(c.find('error') is not None for c in cases)
+          print('All six expected RED regression subcases reproduced')
+          PY
+      - name: GREEN - focused annual-loss and parameter regressions
+        run: |
+          source ~/openquake/bin/activate
+          git diff --exit-code
+          python -m pytest -q openquake/risklib/tests/benefit_cost_ratio_test.py openquake/commonlib/tests/oqvalidation_test.py -k 'test_annual_loss or test_compute_bcr or test_bcr_risk_investigation_time' --junitxml=focused.xml
+      - name: Prepare actual calculation datastore for JMA tests
+        id: fixture
+        run: |
+          source ~/openquake/bin/activate
+          unset OQ_OVERWRITE
+          oq engine --run openquake/qa_tests_data/classical_bcr/case_1/job_risk.ini
+          python - <<'PY'
+          from openquake.commonlib import datastore
+          with datastore.read(1) as ds:
+              print('Native parent datastore calc_id=1:', ds['oqparam'].calculation_mode)
+          PY
+      - name: GREEN - full Risklib including doctests and configuration
+        id: green
+        if: ${{ !cancelled() && steps.native_install.outcome == 'success' }}
+        run: |
+          source ~/openquake/bin/activate
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          git diff --exit-code
+          python -m pytest -q --doctest-modules openquake/risklib openquake/commonlib/tests/oqvalidation_test.py --junitxml=green.xml
+      - name: Baseline control if full suite fails
+        if: ${{ !cancelled() && steps.green.outcome == 'failure' }}
+        run: |
+          source ~/openquake/bin/activate
+          git restore --source="$UPSTREAM_BASE" -- openquake/risklib/riskmodels.py openquake/commonlib/oqvalidation.py openquake/commonlib/tests/oqvalidation_test.py
+          trap 'git restore --source=HEAD -- openquake/risklib/riskmodels.py openquake/commonlib/oqvalidation.py openquake/commonlib/tests/oqvalidation_test.py' EXIT
+          set +e
+          python -m pytest -q openquake/commonlib/tests/oqvalidation_test.py -k 'test_jma_damage_requires_imported_gmfs or test_jma_other_modes_rejected' --junitxml=baseline-jma.xml
+          result=$?
+          set -e
+          echo "Baseline JMA pytest exit: $result"
+          python - <<'PY'
+          import collections
+          import xml.etree.ElementTree as ET
+          def failures(file):
+              cases = ET.parse(file).findall('.//testcase')
+              assert not any(c.find('error') is not None for c in cases)
+              return [(c.attrib['classname'], c.attrib['name'], f.text or '')
+                      for c in cases if (f := c.find('failure')) is not None]
+          green, baseline = failures('green.xml'), failures('baseline-jma.xml')
+          assert len(green) == len(baseline) == 4, (green, baseline)
+          assert collections.Counter((cls, name) for cls, name, _ in green) == collections.Counter((cls, name) for cls, name, _ in baseline)
+          assert all('calc_id=1 missing in the database' in msg for _, _, msg in green + baseline)
+          print('Four identical baseline-existing database errors; full candidate suite remains FAIL, not a demonstrated patch regression')
+          PY
+      - name: Native style checks
+        if: ${{ !cancelled() && steps.native_install.outcome == 'success' }}
+        run: |
+          source ~/openquake/bin/activate
+          git diff --exit-code
+          ruff check openquake
+          python -m pytest -q openquake/baselib/tests/flake8_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oq14-t3-risklib
+          path: |
+            red.xml
+            focused.xml
+            green.xml
+            baseline-jma.xml
+  calculator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '53cc53d18d3fe1108f88c626bfe07d6da7410938'
+          persist-credentials: false
+      - name: Verify exact submission tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          test "$(git rev-parse HEAD^{tree})" = "$STAGING_TREE"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install native engine
+        run: |
+          python install.py devel
+          source ~/openquake/bin/activate
+          pip install pytest pytest-xdist pytest-django
+          pip install -r requirements-aelo-py-linux64.txt
+          pip check
+          oq engine --upgrade-db
+      - name: Full classical BCR calculator QA
+        run: |
+          source ~/openquake/bin/activate
+          unset OQ_OVERWRITE
+          python -m pytest -q -n auto openquake/calculators/tests/classical_bcr_test.py --junitxml=qa.xml
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oq14-t3-calculator
+          path: qa.xml
