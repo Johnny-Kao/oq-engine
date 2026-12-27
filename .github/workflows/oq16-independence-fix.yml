@@ -1,0 +1,185 @@
+name: OQ-16 Staging Revision
+on:
+  push:
+    branches: [ci/oq16-independence-fix]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  STAGING_HEAD: 'c4114e26b336e93d97e421f2f193d4aae5646c0d'
+  UPSTREAM_BASE: '23f493bea58f6794e896bf8a0214bacc60e577a2'
+jobs:
+  risklib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 'c4114e26b336e93d97e421f2f193d4aae5646c0d'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact submission tree and diff
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          test "$(git rev-parse HEAD~3)" = "$UPSTREAM_BASE"
+          test "$(git rev-list --count "$UPSTREAM_BASE"..HEAD)" = 3
+          test "$(git rev-parse HEAD^{tree})" = ccc0622f3b476fb20d507d45dbd91785221842d6
+          git diff --check "$UPSTREAM_BASE" HEAD
+          git diff --stat "$UPSTREAM_BASE" HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install and verify native engine
+        run: |
+          python install.py devel
+          source ~/openquake/bin/activate
+          pip install pytest pytest-xdist pytest-django flake8 ruff
+          pip install -r requirements-aelo-py-linux64.txt
+          pip check
+          oq engine --upgrade-db
+          python - <<'PY'
+          import pathlib
+          import numba
+          from openquake.risklib import scientific
+          print(scientific.__file__, 'Numba DISABLE_JIT:', numba.config.DISABLE_JIT)
+          assert pathlib.Path(scientific.__file__).resolve().is_relative_to(pathlib.Path.cwd())
+          assert not numba.config.DISABLE_JIT
+          PY
+      - name: RED - reproduce three regressions with baseline code
+        run: |
+          set -e
+          source ~/openquake/bin/activate
+          git restore --source="$UPSTREAM_BASE" -- openquake/risklib/scientific.py
+          trap 'git restore --source=HEAD -- openquake/risklib/scientific.py' EXIT
+          set +e
+          python -m pytest -q openquake/commonlib/tests/riskcomputer_test.py::ClassicalRiskComputerTestCase::test_classical_loss_ratio_alignment openquake/commonlib/tests/riskcomputer_test.py::ClassicalRiskComputerTestCase::test_classical_zero_weight_grid openquake/commonlib/tests/riskcomputer_test.py::ClassicalRiskComputerTestCase::test_classical_zero_weight_mixture --junitxml=red.xml
+          result=$?
+          set -e
+          test "$result" -eq 1
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse('red.xml').findall('.//testcase')
+          expected = {'test_classical_loss_ratio_alignment', 'test_classical_zero_weight_grid', 'test_classical_zero_weight_mixture'}
+          assert {c.attrib['name'] for c in cases if c.find('failure') is not None} == expected
+          assert not any(c.find('error') is not None for c in cases)
+          print('All three expected RED regressions reproduced')
+          PY
+      - name: GREEN - Risklib and relocated commonlib regressions
+        run: |
+          source ~/openquake/bin/activate
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          git diff --exit-code
+          python -m pytest -q --doctest-modules openquake/risklib openquake/commonlib/tests/riskcomputer_test.py --junitxml=green.xml
+      - name: Verify full dependency independence suite
+        run: |
+          source ~/openquake/bin/activate
+          python -m pytest -q openquake/commands/tests/independence_test.py --junitxml=independence.xml
+      - name: Native style checks
+        run: |
+          source ~/openquake/bin/activate
+          ruff check openquake
+          python -m pytest -q openquake/baselib/tests/flake8_test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oq16-revision-risklib
+          path: |
+            red.xml
+            green.xml
+            independence.xml
+  calculator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 'c4114e26b336e93d97e421f2f193d4aae5646c0d'
+          persist-credentials: false
+      - name: Verify exact submission tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          test "$(git rev-parse HEAD^{tree})" = ccc0622f3b476fb20d507d45dbd91785221842d6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install native engine
+        run: |
+          python install.py devel
+          source ~/openquake/bin/activate
+          pip install pytest pytest-xdist pytest-django
+          pip install -r requirements-aelo-py-linux64.txt
+          pip check
+          oq engine --upgrade-db
+      - name: Full classical risk calculator QA
+        env:
+          OQ_DISTRIBUTE: 'no'
+        run: |
+          source ~/openquake/bin/activate
+          unset OQ_OVERWRITE
+          python -m pytest -q -n auto openquake/calculators/tests/classical_risk_test.py --junitxml=qa.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oq16-revision-calculator
+          path: qa.xml
+  server-independence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 'c4114e26b336e93d97e421f2f193d4aae5646c0d'
+          persist-credentials: false
+      - name: Verify exact revision
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          test "$(git rev-parse HEAD^{tree})" = ccc0622f3b476fb20d507d45dbd91785221842d6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Native installation and independence tests
+        run: |
+          python install.py devel
+          source ~/openquake/bin/activate
+          pip install pytest
+          pip check
+          oq engine --upgrade-db
+          python -m pytest -q openquake/commands/tests/independence_test.py --junitxml=server-independence.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oq16-revision-server-independence
+          path: server-independence.xml
+  windows-independence:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 'c4114e26b336e93d97e421f2f193d4aae5646c0d'
+          persist-credentials: false
+      - name: Verify exact revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_HEAD"
+          test "$(git rev-parse HEAD^{tree})" = ccc0622f3b476fb20d507d45dbd91785221842d6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Native installation and independence tests
+        shell: pwsh
+        run: |
+          python install.py devel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:USERPROFILE\openquake\Scripts\activate.ps1"
+          python -m pip install pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest -q openquake/commands/tests/independence_test.py --junitxml=windows-independence.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oq16-revision-windows-independence
+          path: windows-independence.xml
