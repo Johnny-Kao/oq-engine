@@ -1,3 +1,6 @@
+  [Johnny Kao]
+  * Avoid repeating conditioned GMF means for zero truncation.
+
   [Michele Simionato]
   * Fixed the impact jobs producing country reports, which were marked as
     complete before their outputs were available.
