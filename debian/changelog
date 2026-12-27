@@ -1,3 +1,6 @@
+  [Johnny Kao]
+  * Reduce temporary allocation when constructing explicit GMF indices.
+
   [Michele Simionato]
   * Fixed the impact jobs producing country reports, which were marked as
     complete before their outputs were available.
