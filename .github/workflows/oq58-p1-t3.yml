@@ -1,0 +1,79 @@
+name: OQ58 P1 staging T3
+on:
+  push:
+    branches: [ci/oq58-p1-aristeidou-t3]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OQ_DISTRIBUTE: 'no'
+  OPENBLAS_NUM_THREADS: '1'
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  NUMBA_NUM_THREADS: '1'
+jobs:
+  t3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify exact staging HEAD and baseline
+        run: |
+          test "$(git rev-parse HEAD^)" = "d5630d811a3c249ae2eaa9d5a88e5e140a2c8f51"
+          test "$(git rev-parse HEAD^^)" = "4afe4d1834f69b00de58f0ecfd9d401b7405f1b2"
+          test "$(git rev-parse HEAD^^^)" = "1e9144728ccddbb596c88968a2f1d900d04a4c02"
+          test "$(git rev-parse HEAD^^^{tree})" = "a5cd668e3c545e20ce8df32fc0441358d47459d3"
+          git diff --check 1e9144728ccddbb596c88968a2f1d900d04a4c02 d5630d811a3c249ae2eaa9d5a88e5e140a2c8f51
+          printf '%s\n' debian/changelog openquake/hazardlib/gsim/aristeidou_2024.py openquake/hazardlib/tests/gsim/aristeidou_2024_test.py | diff - <(git diff --name-only 1e9144728ccddbb596c88968a2f1d900d04a4c02 d5630d811a3c249ae2eaa9d5a88e5e140a2c8f51)
+          git diff --exit-code HEAD^ HEAD -- openquake debian
+      - name: Native installation
+        run: |
+          python install.py devel
+          source ~/openquake/bin/activate
+          pip install pytest pytest-xdist pytest-django flake8 ruff
+          pip install -r requirements-aelo-py-linux64.txt
+          pip check
+          oq engine --upgrade-db
+          python -c "import numpy, numba, toml, h3; print(numpy.__version__, numba.__version__); assert not numba.config.DISABLE_JIT"
+      - name: Baseline parity and scoped native regression
+        run: |
+          source ~/openquake/bin/activate
+          git restore --source=1e9144728ccddbb596c88968a2f1d900d04a4c02 -- openquake/hazardlib/gsim/aristeidou_2024.py
+          trap 'git restore --source=HEAD -- openquake/hazardlib/gsim/aristeidou_2024.py' EXIT
+          PYTHONPATH="$PWD" python .ci/oq58/validate.py "$PWD" baseline-output
+          python -m pytest -q openquake/hazardlib/tests/gsim/aristeidou_2024_test.py -k test_standard_deviations_across_sites --junitxml=baseline-added-test.xml
+          git restore --source=HEAD -- openquake/hazardlib/gsim/aristeidou_2024.py
+          git diff --exit-code -- openquake/hazardlib/gsim/aristeidou_2024.py
+          PYTHONPATH="$PWD" python .ci/oq58/validate.py "$PWD" candidate-output
+          python .ci/oq58/compare.py
+          python -m pytest -q openquake/hazardlib/tests/gsim/aristeidou_2024_test.py --junitxml=candidate-suite.xml
+      - name: Native paired benchmark
+        run: |
+          source ~/openquake/bin/activate
+          PYTHONPATH="$PWD" python -u .ci/oq58/run_bench.py
+      - name: Architecture and style
+        if: always()
+        run: |
+          source ~/openquake/bin/activate
+          git diff --exit-code -- openquake
+          ruff check openquake
+          python -m pytest -q openquake/commands/tests/independence_test.py openquake/baselib/tests/flake8_test.py --junitxml=architecture.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oq58-p1-t3-evidence
+          include-hidden-files: true
+          path: |
+            baseline-output/
+            candidate-output/
+            baseline-added-test.xml
+            candidate-suite.xml
+            calculator.xml
+            architecture.xml
+            .ci/oq58/t3-results.json
