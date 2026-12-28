@@ -1227,7 +1227,9 @@ def fast_agg2(tags, values=None, axis=0):
     (array(['A', 'B'], dtype='<U1'), array([3., 2.]))
     """
     uniq, indices = numpy.unique(tags, return_inverse=True)
-    return uniq, fast_agg(indices, values, axis)
+    # The inverse indices of a nonempty 1D unique result are dense.
+    M = len(uniq) if indices.ndim == 1 and len(uniq) else None
+    return uniq, fast_agg(indices, values, axis, M=M)
 
 
 # NB: the fast_agg functions are usually faster than pandas

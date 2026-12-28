@@ -345,6 +345,7 @@
   [Johnny Kao]
   * Fixed aggregate loss curve statistics to preserve the weights of
     realizations with zero losses.
+  * Avoided a redundant scan of inverse indices when aggregating by tag.
 
   [Michele Simionato]
   * Fixed site ID remapping and retained ground motions at sites with no
