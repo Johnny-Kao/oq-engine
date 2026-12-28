@@ -29,9 +29,72 @@ from collections import namedtuple
 from openquake.baselib.general import (
     block_splitter, split_in_blocks, assert_close, rmsdiff,
     deprecated, DeprecationWarning, cached_property,
-    compress, decompress, random_choice, get_duplicates)
+    compress, decompress, random_choice, get_duplicates, fast_agg, fast_agg2)
 from openquake.baselib.importchecker import (
     check_imports, KNOWN, DEFAULT_EXCLUDES, LOCAL_MODULES, OPTIONAL)
+
+
+class FastAgg2TestCase(unittest.TestCase):
+    def test_counts(self):
+        for tags, expected_tags, expected_counts in [
+                ([7], [7], [1.]),
+                ([7, 7, 7], [7], [3.]),
+                ([3, 1, 2], [1, 2, 3], [1., 1., 1.]),
+                (numpy.array([3, 0, 1, 0, 3, 0, 2, 0])[::2],
+                 [1, 2, 3], [1., 1., 2.])]:
+            with self.subTest(tags=tags):
+                uniq, counts = fast_agg2(tags)
+                numpy.testing.assert_array_equal(uniq, expected_tags)
+                numpy.testing.assert_array_equal(counts, expected_counts)
+
+    def test_values(self):
+        values = numpy.arange(16, dtype=numpy.float32).reshape(4, 4)[:, ::2]
+        uniq, sums = fast_agg2(['b', 'a', 'b', 'a'], values)
+        numpy.testing.assert_array_equal(uniq, ['a', 'b'])
+        numpy.testing.assert_array_equal(sums, [[16., 20.], [8., 12.]])
+        self.assertEqual(sums.dtype, values.dtype)
+
+        values = numpy.array([[1., 2.], [3., 4.]])
+        uniq, sums = fast_agg2([1, 0], values, axis=1)
+        numpy.testing.assert_array_equal(uniq, [0, 1])
+        numpy.testing.assert_array_equal(sums, [[2., 1.], [4., 3.]])
+
+        tags = numpy.array([numpy.nan, 1., numpy.nan, -0.])
+        values = numpy.array([1., numpy.nan, 3., 4.])
+        uniq, sums = fast_agg2(tags, values)
+        numpy.testing.assert_array_equal(uniq, [0., 1., numpy.nan])
+        numpy.testing.assert_array_equal(sums, [4., numpy.nan, 4.])
+
+    def test_legacy_edges(self):
+        # NumPy versions differ in the shape of multidimensional inverse
+        # indices. Preserve the behavior of fast_agg with those indices.
+        for tags, values in [
+                (numpy.empty(0, dtype=int), None),
+                (numpy.array([[0, 1], [1, 0]]), None),
+                (numpy.array([[0], [1]]), numpy.ones((2, 2))),
+                (numpy.array([1, 2]), numpy.array([1.]))]:
+            with self.subTest(tags=tags, values=values):
+                uniq, indices = numpy.unique(tags, return_inverse=True)
+                try:
+                    expected = fast_agg(indices, values)
+                except (ValueError, TypeError) as exc:
+                    with self.assertRaises(type(exc)) as caught:
+                        fast_agg2(tags, values)
+                    self.assertEqual(str(caught.exception), str(exc))
+                else:
+                    actual_tags, actual = fast_agg2(tags, values)
+                    numpy.testing.assert_array_equal(actual_tags, uniq)
+                    numpy.testing.assert_array_equal(actual, expected)
+
+    def test_reuses_group_count(self):
+        # An explicit M avoids fast_agg scanning the inverse indices again.
+        with mock.patch('openquake.baselib.general.fast_agg',
+                        wraps=fast_agg) as agg:
+            fast_agg2([3, 1, 3])
+            self.assertEqual(agg.call_args.kwargs.get('M'), 2)
+            with self.assertRaises(ValueError):
+                fast_agg2([])
+            self.assertIsNone(agg.call_args.kwargs.get('M'))
 
 
 class BlockSplitterTestCase(unittest.TestCase):
