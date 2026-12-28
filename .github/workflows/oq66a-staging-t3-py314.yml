@@ -1,0 +1,92 @@
+name: OQ-66A exact staging T3 Python 3.14
+on:
+  push:
+    branches: [ci/oq66a-t3-py314]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  UPSTREAM_SHA: 'cefd1a1b9ec28b16319d9421554f0f1a859aa0de'
+  STAGING_SHA: '3dc811cd05db6a92ebef93c78f4303b3f79ee96b'
+  STAGING_TREE: '9e9e9b33bb5fc227d9ebc55c81ae3559fbd6f83a'
+  OPENBLAS_NUM_THREADS: '1'
+  OMP_NUM_THREADS: '1'
+  NUMBA_NUM_THREADS: '1'
+jobs:
+  python314:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '3dc811cd05db6a92ebef93c78f4303b3f79ee96b'
+          fetch-depth: 3
+          path: engine
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Verify exact staging head, tree, patch and allowlist
+        working-directory: engine
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$STAGING_TREE"
+          test "$(git rev-parse HEAD~2)" = "$UPSTREAM_SHA"
+          test "$(git hash-object openquake/baselib/general.py)" = db767e4b0e224837bd0a6ccb10379f8aa5cbe380
+          test "$(git hash-object openquake/baselib/tests/general_test.py)" = 336e9861aa2af4bdaf58b23203e035977193df61
+          git diff --check "$UPSTREAM_SHA" HEAD
+          diff -u <(printf '%s\n' debian/changelog openquake/baselib/general.py openquake/baselib/tests/general_test.py) <(git diff --name-only "$UPSTREAM_SHA" HEAD | sort)
+          git diff --exit-code
+          git show "$UPSTREAM_SHA":openquake/baselib/general.py > ../baseline_general.py
+      - name: Install project-native development environment
+        working-directory: engine
+        run: |
+          python install.py devel --extras aelo
+          source ~/openquake/bin/activate
+          python -m pip install pytest pytest-xdist pytest-django flake8 ruff
+          python -m pip check
+          oq engine --upgrade-db
+          python - <<'PY'
+          import pathlib, sys, numpy, numba
+          from openquake.baselib import general
+          assert pathlib.Path(general.__file__).resolve().is_relative_to(pathlib.Path.cwd())
+          assert not numba.config.DISABLE_JIT
+          print(sys.version, numpy.__version__, general.__file__)
+          PY
+          test "$(git rev-parse HEAD^{tree})" = "$STAGING_TREE"
+          git diff --exit-code
+      - name: Baseline controls and expected cardinality regression
+        working-directory: engine
+        run: |
+          source ~/openquake/bin/activate
+          cp ../baseline_general.py openquake/baselib/general.py
+          set +e
+          python -m pytest -q openquake/baselib/tests/general_test.py::FastAgg2TestCase --junitxml=../baseline-edges.xml
+          status=$?
+          set -e
+          git restore --source HEAD -- openquake/baselib/general.py
+          test "$status" -eq 1
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = list(ET.parse('../baseline-edges.xml').iter('testcase'))
+          failures = [c.get('name') for c in cases if c.find('failure') is not None]
+          assert len(cases) == 4 and failures == ['test_reuses_group_count'], failures
+          assert not any(c.find('error') is not None or c.find('skipped') is not None for c in cases)
+          print('Expected RED: one scan-reuse assertion; three behavior tests pass')
+          PY
+          git diff --exit-code
+          test "$(git hash-object openquake/baselib/general.py)" = db767e4b0e224837bd0a6ccb10379f8aa5cbe380
+      - name: Python 3.14 native general regressions
+        working-directory: engine
+        run: |
+          source ~/openquake/bin/activate
+          python -m pytest -q --doctest-modules openquake/baselib/general.py openquake/baselib/tests/general_test.py --junitxml=../python314.xml
+          ruff check openquake/baselib/general.py openquake/baselib/tests/general_test.py
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oq66a-staging-py314
+          path: |
+            python314.xml
+            baseline-edges.xml
