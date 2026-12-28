@@ -1696,6 +1696,23 @@ class RiskComputer(dict):
                 else:
                     self.wdic[riskid, peril] = weight
 
+        if self.calculation_mode == 'classical_risk' and len(self) > 1:
+            self._align_loss_ratios()
+
+    def _align_loss_ratios(self):
+        # Fixed union of mapped grids; weights change probabilities, not knots.
+        # Keep the existing composite-model grid policy and shared models.
+        first = next(iter(self.values())).loss_ratios
+        if all(rm.loss_ratios == first for rm in self.values()):
+            return
+        ratios = {lt: tuple(sorted({x for rm in self.values()
+                                    for x in rm.loss_ratios[lt]}))
+                  for lt in self.loss_types}
+        for rid, rm in self.items():
+            if rm.loss_ratios != ratios:
+                self[rid] = copy.copy(rm)
+                self[rid].loss_ratios = ratios
+
     def output(self, asset_df, haz, sec_losses=(), rndgen=None):
         """
         Compute averages by using the taxonomy mapping
@@ -1721,6 +1738,16 @@ class RiskComputer(dict):
                 outs = dic[peril, lt]
                 if len(outs) == 0:  # can happen for nonstructural_ins
                     continue
+                elif (len(outs) > 1 and
+                      self.calculation_mode == 'classical_risk'):
+                    # Zero-weight models contribute knots, not probabilities.
+                    active = [(curve, w) for curve, w in zip(
+                        outs, weights[peril, lt]) if w != 0]
+                    if not active:
+                        active = list(zip(outs, weights[peril, lt]))
+                    out[lt] = active[0][0].copy()
+                    out[lt]['poe'] = numpy.sum([curve['poe'] * w
+                                                for curve, w in active], axis=0)
                 elif len(outs) > 1 and hasattr(outs[0], 'loss'):
                     # computing average dataframe for event_based_risk/case_8
                     out[lt] = _agg(outs, weights[peril, lt])
